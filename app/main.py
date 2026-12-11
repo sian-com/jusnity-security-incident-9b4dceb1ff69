@@ -1,21 +1,31 @@
-"""教材用の家計簿デモ API（main：意図的に脆弱な構成）。
+"""教材用の家計簿デモ API（solution：多層修正済み）。
 
 実在のサービス・システムの実装を写したものではない。公式発表が明かしていない
 「不具合の種類」「書き込みの経路」は、教材として創作した最小の形で置き換えている。
+
+層1（書き込み認可）：旧アプリ互換の同期処理でも、書き換える相手をログイン中の本人に限る。
+層2（旧認証情報の最小化）：旧認証方式の情報は受け取っても保存しない（DB からは移行で廃棄済み）。
+層4（検知・通知）：書き込みの試行を値なしで記録し、複数アカウントへの書き込み試行に警告を立て、
+                  メールアドレスが変わったら元の宛先への通知を積む。
 """
 import os
 from datetime import date
-from typing import Optional
+from typing import Iterable, Optional
 
 import psycopg
 from fastapi import FastAPI, Header, HTTPException
 from psycopg.rows import dict_row
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 SERVICE_ID = "jusnity-profile-overwrite-lab"
-VARIANT = "vulnerable-main"
+VARIANT = "hardened-solution"
 DATABASE_URL = os.environ["DATABASE_URL"]
 EMAIL_PATTERN = r"^[^@\s]+@[^@\s]+$"
+
+# 層4：1人の操作者が FANOUT_WINDOW_MINUTES 分以内に自分以外の FANOUT_THRESHOLD アカウント以上へ
+# 書き込もうとしたら（許可・拒否を問わず）警告を立てる
+FANOUT_WINDOW_MINUTES = 10
+FANOUT_THRESHOLD = 3
 
 app = FastAPI(title="Lab Ledger Demo", docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -43,18 +53,63 @@ def current_user(conn, authorization: Optional[str]):
     ).fetchone()
 
 
+def record_audit(conn, actor_id, target_id, endpoint_kind: str, decision: str, fields: Iterable[str]) -> None:
+    """層4：書き込みの試行を記録する。項目の名前だけを残し、値（ニックネーム・メール等）は残さない。"""
+    conn.execute(
+        "INSERT INTO lab_profile_audit (actor_user_id, target_user_id, endpoint_kind, decision, changed_fields) "
+        "VALUES (%s, %s, %s, %s, %s)",
+        (actor_id, target_id, endpoint_kind, decision, ",".join(sorted(fields))),
+    )
+
+
+def detect_cross_account_fanout(conn, actor_id: int) -> None:
+    """層4：同じ操作者が短時間に複数の他人のアカウントへ書き込もうとしていたら警告を立てる。"""
+    n = conn.execute(
+        "SELECT count(DISTINCT target_user_id) AS n FROM lab_profile_audit "
+        "WHERE actor_user_id = %s AND target_user_id IS NOT NULL AND target_user_id <> %s "
+        "AND created_at > now() - make_interval(mins => %s)",
+        (actor_id, actor_id, FANOUT_WINDOW_MINUTES),
+    ).fetchone()["n"]
+    if n >= FANOUT_THRESHOLD:
+        conn.execute(
+            "INSERT INTO lab_security_alerts (alert_kind, actor_user_id, detail) VALUES (%s, %s, %s)",
+            ("cross_account_write_fanout", actor_id, f"distinct_targets={n} window_minutes={FANOUT_WINDOW_MINUTES}"),
+        )
+
+
+def apply_own_profile_update(conn, user, fields: dict, endpoint_kind: str):
+    """本人の登録情報だけを書き換え、記録と（メールが変わったら）元の宛先への通知を残す。"""
+    row = conn.execute(
+        "UPDATE lab_users SET nickname = coalesce(%s, nickname), email = coalesce(%s, email), "
+        "updated_at = now() WHERE user_id = %s RETURNING nickname, email",
+        (fields.get("nickname"), fields.get("email"), user["user_id"]),
+    ).fetchone()
+    record_audit(conn, user["user_id"], user["user_id"], endpoint_kind, "allowed", fields.keys())
+    if "email" in fields and fields["email"] != user["email"]:
+        # 層4：元のメールアドレス宛てに「変更されました」の通知を積む（新しいアドレスは載せない）
+        conn.execute(
+            "INSERT INTO lab_mail_outbox (user_id, to_address, template) VALUES (%s, %s, %s)",
+            (user["user_id"], user["email"], "email_changed_notice"),
+        )
+    return row
+
+
 class ProfileUpdate(BaseModel):
     nickname: Optional[str] = Field(default=None, min_length=1, max_length=40)
     email: Optional[str] = Field(default=None, min_length=3, max_length=254, pattern=EMAIL_PATTERN)
 
 
 class LegacyProfileSync(BaseModel):
-    """旧アプリ（旧認証方式の時代のクライアント）が送ってくる同期データ。"""
+    """旧アプリ（旧認証方式の時代のクライアント）が送ってくる同期データ。
+
+    層2：legacy_password_digest などの旧認証方式の情報は受け付けない（届いても捨てる）。
+    """
+
+    model_config = ConfigDict(extra="ignore")
 
     user_id: int
     nickname: Optional[str] = Field(default=None, min_length=1, max_length=40)
     email: Optional[str] = Field(default=None, min_length=3, max_length=254, pattern=EMAIL_PATTERN)
-    legacy_password_digest: Optional[str] = Field(default=None, max_length=200)
 
 
 class LedgerEntryIn(BaseModel):
@@ -87,35 +142,35 @@ def update_my_profile(body: ProfileUpdate, authorization: Optional[str] = Header
     with connect() as conn:
         user = current_user(conn, authorization)
         if user is None:
+            record_audit(conn, None, None, "me_profile", "denied_unauthenticated", fields.keys())
+            conn.commit()
             raise HTTPException(status_code=401, detail="authentication_required")
         if not fields:
             raise HTTPException(status_code=400, detail="no_fields")
-        row = conn.execute(
-            "UPDATE lab_users SET nickname = coalesce(%s, nickname), email = coalesce(%s, email), "
-            "updated_at = now() WHERE user_id = %s RETURNING nickname, email",
-            (fields.get("nickname"), fields.get("email"), user["user_id"]),
-        ).fetchone()
-        # 足りない点：変更の記録も、元のメールアドレスへの通知も残さない
+        row = apply_own_profile_update(conn, user, fields, "me_profile")
     return {"user_id": user["user_id"], "nickname": row["nickname"], "email": row["email"]}
 
 
 @app.post("/api/legacy/profile-sync")
 def legacy_profile_sync(body: LegacyProfileSync, authorization: Optional[str] = Header(default=None)):
-    """旧アプリ向けの互換処理（移行後も残っている）。"""
+    """旧アプリ向けの互換処理。層1：書き換える相手をログイン中の本人に限る。"""
+    fields = body.model_dump(exclude_none=True, exclude={"user_id"})
     with connect() as conn:
         user = current_user(conn, authorization)
         if user is None:
+            record_audit(conn, None, body.user_id, "legacy_sync", "denied_unauthenticated", fields.keys())
+            conn.commit()
             raise HTTPException(status_code=401, detail="authentication_required")
-        # 不具合：ログインしているかは確かめるが、body の user_id がログイン中の本人かを確かめていない。
-        # そのため、ログインできる人なら誰でも、他人の登録情報（旧認証方式の情報を含む）を書き換えられる。
-        conn.execute(
-            "UPDATE lab_users SET nickname = coalesce(%s, nickname), email = coalesce(%s, email), "
-            "legacy_password_digest = coalesce(%s, legacy_password_digest), updated_at = now() "
-            "WHERE user_id = %s",
-            (body.nickname, body.email, body.legacy_password_digest, body.user_id),
-        )
-        # 足りない点：書き込みの試行を記録せず、複数アカウントへの書き込みにも気づけない
-    # 書き込みの結果だけを返し、元の登録情報は返さない（読み取りはできない形）
+        if body.user_id != user["user_id"]:
+            record_audit(conn, user["user_id"], body.user_id, "legacy_sync", "denied_forbidden", fields.keys())
+            detect_cross_account_fanout(conn, user["user_id"])
+            conn.commit()
+            # 存在しない ID でも同じ応答にして、ID の有無を探れないようにする
+            raise HTTPException(status_code=403, detail="forbidden")
+        if not fields:
+            raise HTTPException(status_code=400, detail="no_fields")
+        apply_own_profile_update(conn, user, fields, "legacy_sync")
+    # 書き込みの結果だけを返し、登録情報は返さない
     return {"result": "synced"}
 
 
