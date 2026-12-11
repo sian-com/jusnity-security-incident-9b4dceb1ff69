@@ -107,7 +107,8 @@ class LegacyProfileSync(BaseModel):
 
     model_config = ConfigDict(extra="ignore")
 
-    user_id: int
+    # PostgreSQL の integer（32-bit 符号付き）の正の範囲に収め、範囲外入力で 500 を起こさない
+    user_id: int = Field(ge=1, le=2_147_483_647)
     nickname: Optional[str] = Field(default=None, min_length=1, max_length=40)
     email: Optional[str] = Field(default=None, min_length=3, max_length=254, pattern=EMAIL_PATTERN)
 

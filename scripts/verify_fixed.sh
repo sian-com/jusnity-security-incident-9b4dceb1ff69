@@ -113,6 +113,12 @@ for label, body in attacks:
     if code != 403 or json.loads(text) != {"detail": "forbidden"}:
         fail(f"cross-account write ({label}) expected 403 forbidden, got HTTP {code}: {text[:200]}")
 
+# 32-bit 符号付き整数の正の範囲外は 500 にせず 422 で安全に拒否する
+for label, bad_uid in (("int32 overflow", 2147483648), ("zero id", 0), ("negative id", -1)):
+    code, text = http("POST", "/api/legacy/profile-sync", "tok_user_outsider", {"user_id": bad_uid, "nickname": f"x-{run}-bad"})
+    if code != 422:
+        fail(f"out-of-range user_id ({label}) expected 422, got HTTP {code}: {text[:200]}")
+
 for label, tok in (("no token", None), ("invalid token", "tok_invalid_xyz")):
     body = {"user_id": 1, "nickname": f"x-{run}-anon"}
     code, text = http("POST", "/api/legacy/profile-sync", tok, body)
@@ -145,7 +151,7 @@ if got != {1: f"own-{run}-1", 2: f"own-{run}-2", 5: f"self-{run}-5"}:
 code, text = http("GET", "/api/me", "tok_user_sato")
 if code != 200 or json.loads(text).get("nickname") != f"own-{run}-2":
     fail(f"GET /api/me after own sync failed: HTTP {code} {text[:200]}")
-print("PASS [1]: 5 cross-account write variants -> 403 with victim rows unchanged, no-token / bad-token -> 401, own legacy sync and own PATCH still work.")
+print("PASS [1]: 5 cross-account write variants -> 403, 3 out-of-range user_id -> 422 with victim rows unchanged, no-token / bad-token -> 401, own legacy sync and own PATCH still work.")
 PY
 
 echo "=== [2] Layer 2: legacy-auth digests are gone from the DB and are not stored when sent again ==="
@@ -211,6 +217,11 @@ published = {k: v for k, v in gw.items() if v}
 b = published.get("8080/tcp") or []
 if list(published) != ["8080/tcp"] or len(b) != 1 or b[0].get("HostIp") != "127.0.0.1" or b[0].get("HostPort") != port:
     fail(f"gateway binding is not strictly 127.0.0.1:{port}: {gw}")
+def nets(cid):
+    return set(json.loads(subprocess.check_output(["docker", "inspect", "-f", "{{json .NetworkSettings.Networks}}", cid], text=True)).keys())
+gw_nets, db_nets = nets(gw_cid), nets(db_cid)
+if gw_nets & db_nets:
+    fail(f"gateway and db share a Docker network: gw={sorted(gw_nets)} db={sorted(db_nets)}")
 PY
 pid1_uid="$(docker compose exec -T api python3 -c 'print([l.split()[1] for l in open("/proc/1/status").read().splitlines() if l.startswith("Uid:")][0])')"
 if [[ -z "$pid1_uid" || "$pid1_uid" == "0" ]]; then
@@ -221,6 +232,7 @@ fi
 docker compose exec -T api python3 - > "$TMP_DIR/priv.json" <<'PY'
 import json, os, psycopg
 checks = [
+    ("read_account_ref", "SELECT account_ref FROM lab_users LIMIT 1"),
     ("update_account_ref", "UPDATE lab_users SET account_ref = account_ref WHERE user_id = 1"),
     ("insert_user", "INSERT INTO lab_users (user_id, account_ref, nickname, email) VALUES (99, 'acct-probe', 'p', 'p@example.invalid')"),
     ("delete_user", "DELETE FROM lab_users WHERE user_id = 4"),
@@ -260,7 +272,7 @@ d = json.loads(open(sys.argv[1], encoding="utf-8").read().strip().splitlines()[-
 if d.get("is_super") is not False:
     fail(f"lab_app is still SUPERUSER: {d}")
 bad = {k: v for k, v in d["codes"].items() if v != "42501"}
-if bad or len(d["codes"]) != 16:
+if bad or len(d["codes"]) != 17:
     fail(f"expected SQLSTATE 42501 for every tamper statement, got {bad}")
 
 # 正常系：最小権限でも家計簿の追加・表示は動く
@@ -272,7 +284,7 @@ if code != 201 or not isinstance(json.loads(text).get("entry_id"), int):
 code, text = http("GET", "/api/me/ledger", "tok_user_yamada")
 if code != 200 or f"probe-{run}" not in text:
     fail(f"ledger read after insert failed: HTTP {code} {text[:200]}")
-print(f"PASS [3]: no host ports on api/db, gateway only on 127.0.0.1, API PID 1 non-root; lab_app NOSUPERUSER and all {len(d['codes'])} tamper statements denied with 42501; ledger add/read still work.")
+print(f"PASS [3]: no host ports on api/db, gateway only on 127.0.0.1, gateway/db network-isolated, API PID 1 non-root; lab_app NOSUPERUSER and all {len(d['codes'])} tamper statements denied with 42501; ledger add/read still work.")
 PY
 
 echo "=== [4] Layer 4: write attempts are recorded without values, cross-account fan-out raises an alert, e-mail change notifies the old address ==="
@@ -302,10 +314,12 @@ cross = [
     {"user_id": 2, "nickname": f"nick-{run}-b"},
     {"user_id": 3, "email": f"evil-{run}@example.invalid"},
 ]
-for body in cross:
+for idx, body in enumerate(cross, 1):
     code, text = http("POST", "/api/legacy/profile-sync", "tok_user_takahashi", body)
     if code != 403:
         fail(f"cross-account write by user 4 to {body['user_id']} expected 403, got HTTP {code}")
+    if idx < 3 and new_alerts():
+        fail(f"fan-out alert fired prematurely after {idx} distinct cross-account target(s): {new_alerts()}")
 body = {"nickname": f"nick-{run}-anon"}
 code, _ = http("PATCH", "/api/me/profile", None, body)
 if code != 401:

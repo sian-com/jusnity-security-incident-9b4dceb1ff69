@@ -85,8 +85,8 @@ REVOKE ALL ON SCHEMA public FROM PUBLIC;
 REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC;
 GRANT USAGE ON SCHEMA public TO lab_app;
 
--- 登録情報：読むのは画面に要る列だけ。書き換えられるのはニックネーム・メール・更新日時だけ
-GRANT SELECT (user_id, account_ref, nickname, email, created_at, updated_at) ON lab_users TO lab_app;
+-- 登録情報：読むのはアプリが参照する3列だけ。書き換えられるのはニックネーム・メール・更新日時だけ
+GRANT SELECT (user_id, nickname, email) ON lab_users TO lab_app;
 GRANT UPDATE (nickname, email, updated_at) ON lab_users TO lab_app;
 -- 今のログイン方式：読むだけ
 GRANT SELECT (token, user_id) ON lab_account_tokens TO lab_app;

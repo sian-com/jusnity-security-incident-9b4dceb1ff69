@@ -25,8 +25,8 @@
 [クライアント（架空の利用者5名。うち1名が「外部の第三者」役）]
    │ Bearer トークン（今のログイン方式）
    ▼
-[Nginx 127.0.0.1:23360] ──▶ [FastAPI（uid 10001 で動く。ホストへのポート公開なし）] ──▶ [PostgreSQL lab_ledger（ポート公開なし）]
-     ・POST /api/legacy/profile-sync … 層1：body の user_id が本人でなければ 403（存在しない ID も同じ応答）
+[Nginx 127.0.0.1:23360（frontend のみ）] ──▶ [FastAPI（uid 10001 / cap_drop: ALL / no-new-privileges。ポート公開なし）] ──▶ [PostgreSQL lab_ledger（backend internal のみ。ポート公開なし）]
+     ・POST /api/legacy/profile-sync … 層1：body の user_id が本人でなければ 403（存在しない ID も同じ応答。32-bit 正の整数範囲外は 422）
                                         層2：legacy_password_digest は受け取っても捨てる
      ・PATCH /api/me/profile         … 本人だけを書き換える（今どおり）
      ・両方の書き込み                … 層4：試行を lab_profile_audit に値なしで記録、10分以内に他人3アカウント以上への
@@ -39,7 +39,7 @@
 
 | 対象 | 許している操作 |
 |---|---|
-| `lab_users` | `SELECT`（`user_id`, `account_ref`, `nickname`, `email`, `created_at`, `updated_at`）、`UPDATE`（`nickname`, `email`, `updated_at`） |
+| `lab_users` | `SELECT`（`user_id`, `nickname`, `email` の3列のみ）、`UPDATE`（`nickname`, `email`, `updated_at`） |
 | `lab_account_tokens` | `SELECT`（`token`, `user_id`） |
 | `lab_ledger_entries` | `SELECT`, `INSERT`（更新・削除は不可） |
 | `lab_profile_audit` | `INSERT`、`SELECT`（`actor_user_id`, `target_user_id`, `created_at` の3列。警告の判定に使う） |
@@ -73,10 +73,10 @@
 
 | 層 | 修正 | 検査（抜粋） |
 |---|---|---|
-| 1. 書き込み認可 | `app/main.py`：旧アプリ互換の同期処理で `user_id` が本人でなければ 403 | 他人宛ての書き込み5通り（数値・文字列の ID、旧認証情報つき、メールだけ、存在しない ID）がすべて 403 で、相手の行が1バイトも変わらない。未ログイン・不正トークンは 401。本人の同期・本人の変更は反映される |
+| 1. 書き込み認可 | `app/main.py`：旧アプリ互換の同期処理で `user_id` が本人でなければ 403（32-bit 正の整数範囲外は 422） | 他人宛ての書き込み5通り（数値・文字列の ID、旧認証情報つき、メールだけ、存在しない ID）がすべて 403、範囲外 ID（2147483648・0・-1）が 422 で、相手の行が1バイトも変わらない。未ログイン・不正トークンは 401。本人の同期・本人の変更は反映される |
 | 2. 旧認証情報の最小化 | `db/02_retire_legacy_auth.sql`（初期化時に1回だけ流す廃棄の移行）、`app/main.py`（受け取っても保存しない） | `pg_dump` の中に初期の旧認証情報も攻撃で送った値も無い。`legacy` を含む列が無い。本人が送り直しても保存されない。5人全員が今の方式でログインできる |
-| 3. DB最小権限 | `db/01_init.sql`（`NOSUPERUSER`・列と操作単位の GRANT）、`app/Dockerfile`（root で動かさない） | アプリ接続ロールで16種類の改ざん・削除・読み取り（トークンの追加、家計簿の更新、記録の削除、通知先の読み取り、表の作成など）がすべて SQLSTATE `42501`。api・db はホストにポートを出さず、gateway は `127.0.0.1` だけ。家計簿の追加・表示は動く |
-| 4. 検知・通知 | `app/main.py`：書き込みの記録・複数アカウントへの書き込みの警告・元の宛先への通知 | この層の検査で送った6件の試行が1対1で記録され、値は残らない。本人の更新では警告せず、他人3アカウントへの書き込み試行で警告が立つ。メール変更で元のアドレス宛ての通知が1件だけ積まれる |
+| 3. DB最小権限 | `db/01_init.sql`（`NOSUPERUSER`・列と操作単位の GRANT）、`app/Dockerfile`（root で動かさない）、`docker-compose.yml`（`frontend`/`backend` ネットワーク分離・`cap_drop: ALL`・`no-new-privileges`） | アプリ接続ロールで17種類の改ざん・削除・読み取り（`account_ref` の読み取り、トークンの追加、家計簿の更新、記録の削除、通知先の読み取り、表の作成など）がすべて SQLSTATE `42501`。api・db はホストにポートを出さず、gateway は `127.0.0.1` だけで db とネットワーク分離。家計簿の追加・表示は動く |
+| 4. 検知・通知 | `app/main.py`：書き込みの記録・複数アカウントへの書き込みの警告・元の宛先への通知 | この層の検査で送った6件の試行が1対1で記録され、値は残らない。本人の更新や他人2アカウント時点では警告せず、他人3アカウントへの書き込み試行で警告が立つ。メール変更で元のアドレス宛ての通知が1件だけ積まれる |
 
 教材の範囲：警告は「10分以内・自分以外の3アカウント以上」の1つの規則だけで、しきい値を超えた試行のたびに1行入ります（まとめ・通知先への連絡はしません）。通知は送信待ちの表に積むだけで、メールは送りません。旧認証情報の廃棄は初期化時の1回だけの処理で、WAL やバックアップに残った古い値の扱いは範囲外です。
 
