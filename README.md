@@ -64,7 +64,7 @@ docker compose up -d --build
 ./scripts/reproduce.sh
 ```
 
-`reproduce.sh` は、ready 応答でこのラボの識別子（`jusnity-profile-overwrite-lab`）を最大40秒待って確かめ、別のサービスが同じポートにいたら止まります。4つの観点を1件ずつ確かめ、1件でも期待と違えば終了コード 1 で止まります。
+`reproduce.sh` は、ready 応答でこのラボの識別子（`jusnity-profile-overwrite-lab`）と `variant: vulnerable-main`・初期ユーザー数（5名）を最大40秒待って確かめ、別のサービスや `solution` ブランチが同じポートにいたら止まります。4つの観点を1件ずつ確かめ、1件でも期待と違えば終了コード 1 で止まります。
 
 ### 2. 4つの観点を修正する
 

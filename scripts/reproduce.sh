@@ -69,14 +69,31 @@ echo "=== [0] Waiting for service readiness (${LAB_BASE_URL}/ready) ==="
 ready_ok=0
 for _ in $(seq 1 40); do
   resp="$(curl -fsS -m 2 "${LAB_BASE_URL}/ready" 2>/dev/null || true)"
-  if echo "$resp" | python3 -c 'import sys,json; d=json.load(sys.stdin); sys.exit(0 if d.get("service")=="jusnity-profile-overwrite-lab" else 1)' 2>/dev/null; then
+  rc=0
+  echo "$resp" | python3 -c '
+import json, sys
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+if d.get("service") != "jusnity-profile-overwrite-lab":
+    sys.exit(1)
+if d.get("variant") != "vulnerable-main":
+    v = d.get("variant")
+    print(f"ERROR: found variant={v!r} on ready endpoint, expected vulnerable-main (run docker compose down -v on the other branch first)", file=sys.stderr)
+    sys.exit(2)
+sys.exit(0 if d.get("users_seeded") == 5 else 1)
+' || rc=$?
+  if [[ "$rc" -eq 0 ]]; then
     ready_ok=1
     break
+  elif [[ "$rc" -eq 2 ]]; then
+    exit 1
   fi
   sleep 1
 done
 if [[ "$ready_ok" -ne 1 ]]; then
-  echo "ERROR: jusnity-profile-overwrite-lab did not become ready on ${LAB_BASE_URL} (another service on this port?)" >&2
+  echo "ERROR: jusnity-profile-overwrite-lab (vulnerable-main) did not become ready on ${LAB_BASE_URL} (another service on this port?)" >&2
   exit 1
 fi
 
